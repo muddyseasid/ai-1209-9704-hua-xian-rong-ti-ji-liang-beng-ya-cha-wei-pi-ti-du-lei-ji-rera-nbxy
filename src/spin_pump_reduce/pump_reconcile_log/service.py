@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any, Sequence
 
@@ -48,6 +49,11 @@ class PumpReconcileService:
         self._sched = DenierGradScheduler(version_store=version_store)
         self._sched.restore_checkpoint_state(init_weights_json, init_step)
         self._gate = PackClogGate(version_store=version_store)
+        # The scheduler buffer, weights and SQLite checkpoint commit form one shared, mutable
+        # state machine, so the whole commit critical section is serialised per service instance.
+        # A batch that arrives concurrently therefore either commits first, or -- if it is the same
+        # batch/idempotency key -- observes the winner's checkpoint and replays it unchanged.
+        self._commit_lock = threading.RLock()
 
     @property
     def store(self) -> SpinVersionStore:
@@ -123,7 +129,21 @@ class PumpReconcileService:
             current_watermark_epoch=current_watermark_epoch,
             preserve_order=True,
         )
+        # Concurrent submissions must observe one committed result: the checkpoint lookup and the
+        # weight/step mutation happen inside the same critical section.
+        with self._commit_lock:
+            return self._process_batch_locked(
+                manifest,
+                idempotency_key=idempotency_key,
+                rule_version=rule_version,
+            )
 
+    def _process_batch_locked(
+        self,
+        manifest: Any,
+        idempotency_key: str,
+        rule_version: int | None,
+    ) -> PipelineExecutionReport:
         existing = self._store.get_checkpoint_by_key(idempotency_key)
         if existing is not None:
             if existing.payload_digest != manifest.payload_digest or existing.batch_id != manifest.batch_id:
@@ -202,8 +222,38 @@ class PumpReconcileService:
                 f"parity check failed for batch {manifest.batch_id}: diff={parity.pre_post_scaled_diff}"
             )
 
-        step_receipt = self._sched.finalize_step(manifest.batch_id, target_version, rule=active_rule)
-        decision = self._gate.evaluate(merged_reduction, step_receipt.weights_after, rule=active_rule)
+        # Arbitrate pack replacement first, using the pre-update weights, so that the reference
+        # scope and the learning update are both derived from the same healthy population.
+        preliminary = self._gate.evaluate(merged_reduction, self._sched.weights, rule=active_rule)
+        scoped_keys = frozenset(preliminary.healthy_reference_keys)
+        valid_keys = frozenset(
+            e.key for e in merged_reduction.channels if e.valid_count > 0 and e.sum_weight > _ZERO
+        )
+        isolate_keys = valid_keys - scoped_keys
+        isolate_slots = frozenset(key.pump_slot for key in isolate_keys)
+
+        if isolate_keys:
+            # Recompute the healthy-only reference reduction from the same canonical channels; the
+            # excluded pumps contribute neither global moments nor gradient statistics.
+            healthy_reduction = self._agg.select_channels(
+                merged_reduction,
+                list(preliminary.healthy_reference_keys),
+                batch_id=manifest.batch_id,
+            )
+            self._sched.rebase_on_reduction(healthy_reduction, rule=active_rule, skip_slots=isolate_slots)
+            step_receipt = self._sched.finalize_step(
+                manifest.batch_id, target_version, rule=active_rule, skip_slots=isolate_slots
+            )
+            decision = self._gate.evaluate(
+                merged_reduction,
+                step_receipt.weights_after,
+                rule=active_rule,
+                reference_reduction=healthy_reduction,
+                isolate_keys=isolate_keys,
+            )
+        else:
+            step_receipt = self._sched.finalize_step(manifest.batch_id, target_version, rule=active_rule)
+            decision = self._gate.evaluate(merged_reduction, step_receipt.weights_after, rule=active_rule)
 
         verdict_summary = decision.to_summary_dict()
         verdict_summary["effective_lr"] = str(step_receipt.effective_lr)
@@ -262,9 +312,10 @@ class PumpReconcileService:
     def rollback_policy(
         self, target_version: int, expected_current_version: int, reason: str = "operator rollback"
     ) -> RollbackReceipt:
-        receipt = self._store.rollback_to_version(target_version, expected_current_version, reason=reason)
-        self._sched.restore_checkpoint_state(receipt.restored_weights_json, receipt.restored_step_index)
-        return receipt
+        with self._commit_lock:
+            receipt = self._store.rollback_to_version(target_version, expected_current_version, reason=reason)
+            self._sched.restore_checkpoint_state(receipt.restored_weights_json, receipt.restored_step_index)
+            return receipt
 
     def get_state_summary(self) -> dict[str, Any]:
         snap = self._store.get_policy_snapshot()

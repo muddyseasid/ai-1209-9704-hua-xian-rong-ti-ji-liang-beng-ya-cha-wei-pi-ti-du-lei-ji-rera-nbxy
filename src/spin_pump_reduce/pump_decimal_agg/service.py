@@ -211,6 +211,38 @@ class PumpDecimalAggregator:
 
         return self._finalize_from_buckets(batch_id, rule_version, buckets)
 
+    def select_channels(
+        self,
+        reduction: BatchReductionResult,
+        keys: Sequence[PumpChannelKey],
+        batch_id: str | None = None,
+    ) -> BatchReductionResult:
+        """Rebuild a reduction from a subset of canonical channels with recomputed global moments.
+
+        Used to derive the healthy-pump reference scope from an already-reduced batch: dropping a
+        channel discards its sufficient statistics entirely, so the retained channels see exactly
+        the global moments they would have seen had the excluded pumps never been reported.
+        """
+        wanted = set(keys)
+        unknown = wanted.difference(entry.key for entry in reduction.channels)
+        if unknown:
+            raise ValueError(f"cannot select channels absent from reduction {reduction.batch_id}: {sorted(unknown)}")
+        target_batch = batch_id or reduction.batch_id
+        buckets: dict[PumpChannelKey, _ChannelAccumulator] = {}
+        for entry in reduction.channels:
+            if entry.key not in wanted:
+                continue
+            acc = _ChannelAccumulator()
+            acc.valid_count = entry.valid_count
+            acc.padding_count = entry.padding_count
+            acc.sentinel_count = entry.sentinel_count
+            acc.sum_weight = entry.sum_weight
+            acc.sum_centered_dp = entry.sum_centered_dp
+            acc.sum_scaled_dp = entry.sum_scaled_dp
+            acc.sum_sq_scaled_dp = entry.sum_sq_scaled_dp
+            buckets[entry.key] = acc
+        return self._finalize_from_buckets(target_batch, reduction.rule_version, buckets)
+
     def merge_results(
         self,
         results: Sequence[BatchReductionResult],

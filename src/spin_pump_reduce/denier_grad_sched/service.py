@@ -116,6 +116,34 @@ class DenierGradScheduler:
                 self._acc_slot_scaled[slot] = self._acc_slot_scaled.get(slot, _ZERO) + entry.sum_scaled_dp
         return self.buffer_state(resolved.version)
 
+    def rebase_on_reduction(
+        self,
+        reduction: BatchReductionResult,
+        rule: SpinRuleVersion | None = None,
+        skip_slots: frozenset[str] | set[str] | None = None,
+    ) -> AccumulatedBufferState:
+        """Replace the accumulated buffer with the moments of a post-isolation reduction.
+
+        When a batch declares clogged/outlier slots, the healthy-pump reference batch and the
+        gradient update are both derived from the reduction with those channels removed, so the
+        retained slots are updated exactly as if the excluded pumps had never been reported.
+        """
+        resolved = self._resolve_rule(reduction.batch_id, reduction.rule_version, rule)
+        excluded = skip_slots or frozenset()
+        self.clear_accumulator()
+        self._buffer_rule_version = resolved.version
+        self._micro_batches = 1
+        self._acc_weight = reduction.total_weight
+        self._acc_scaled = reduction.global_sum_scaled_dp
+        self._acc_sq = reduction.global_sum_sq_scaled_dp
+        for entry in reduction.channels:
+            slot = entry.key.pump_slot
+            if slot in excluded:
+                continue
+            self._acc_slot_weight[slot] = self._acc_slot_weight.get(slot, _ZERO) + entry.sum_weight
+            self._acc_slot_scaled[slot] = self._acc_slot_scaled.get(slot, _ZERO) + entry.sum_scaled_dp
+        return self.buffer_state(resolved.version)
+
     def effective_learning_rate(self, rule: SpinRuleVersion, step_idx: int) -> Decimal:
         with localcontext() as ctx:
             ctx.prec = _PREC
@@ -128,6 +156,7 @@ class DenierGradScheduler:
         batch_id: str,
         rule_version: int,
         rule: SpinRuleVersion | None = None,
+        skip_slots: frozenset[str] | set[str] | None = None,
     ) -> GradientStepReceipt:
         resolved = self._resolve_rule(batch_id, rule_version, rule)
         if self._buffer_rule_version is not None and self._buffer_rule_version != resolved.version:
@@ -139,6 +168,7 @@ class DenierGradScheduler:
         weights_before = self._weights
         consumed = self._micro_batches
         lr = self.effective_learning_rate(resolved, self._step_index)
+        excluded_slots = skip_slots or frozenset()
 
         if self._acc_weight <= _ZERO:
             self.clear_accumulator()
@@ -177,7 +207,7 @@ class DenierGradScheduler:
             for slot in all_slots:
                 w_old = weights_before.slot_decay_weights.get(slot, _ONE)
                 sw = self._acc_slot_weight.get(slot, _ZERO)
-                if sw > _ZERO:
+                if sw > _ZERO and slot not in excluded_slots:
                     s_mean = self._acc_slot_scaled[slot] / sw
                     target = _ONE + Decimal("0.25") * s_mean
                     slot_grads[slot] = (w_old - target) + (resolved.l2_decay * w_old)
@@ -200,10 +230,9 @@ class DenierGradScheduler:
             new_slope = (weights_before.slope_scaled_dp - lr * g_slope * scale).quantize(_QUANT_12)
             new_var = (weights_before.var_penalty_weight - lr * g_var * scale).quantize(_QUANT_12)
             new_slots = {
-                slot: (weights_before.slot_decay_weights.get(slot, _ONE) - lr * slot_grads[slot] * scale).quantize(
-                    _QUANT_12
-                )
+                slot: (w_old - lr * slot_grads[slot] * scale).quantize(_QUANT_12)
                 for slot in all_slots
+                if slot not in excluded_slots
             }
 
         updated = DecayWeightVector(

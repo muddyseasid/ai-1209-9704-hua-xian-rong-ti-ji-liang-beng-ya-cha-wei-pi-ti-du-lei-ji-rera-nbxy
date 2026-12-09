@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+from spin_pump_reduce.pump_decimal_agg.contracts import PumpChannelKey
+
 
 class ClogGateVersionError(RuntimeError):
     """Raised when pack-clog arbitration is attempted against a stale or frozen rule version."""
@@ -23,6 +25,7 @@ class PumpClogVerdict:
     deviation_z: Decimal
     valid_count: int
     reason: str
+    reference_scope: str = "peer_slot_median"
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,9 @@ class ManifoldDecision:
     warn_slots: tuple[str, ...]
     quarantined_slots: tuple[str, ...]
     verdicts: tuple[PumpClogVerdict, ...]
+    healthy_reference_keys: tuple[PumpChannelKey, ...] = ()
+    healthy_reference_digest: str = ""
+    isolate_slots: tuple[str, ...] = ()
 
     def to_summary_dict(self) -> dict[str, object]:
         return {
@@ -45,5 +51,7 @@ class ManifoldDecision:
             "replace_pack_slots": list(self.replace_pack_slots),
             "warn_slots": list(self.warn_slots),
             "quarantined_slots": list(self.quarantined_slots),
+            "isolate_slots": list(self.isolate_slots),
+            "healthy_reference_digest": self.healthy_reference_digest,
             "verdict_count": len(self.verdicts),
         }

@@ -28,3 +28,9 @@
 - `PumpProbeReading`：`sample_id`、`beam_id`、`pump_slot` 非空；`window_epoch >= 0`；支持 `is_padding` 与 `probe_status` 标记。
 - 物理合法范围（超出即触发探头隔离）：`melt_temp_c` 位于 `[150.0, 420.0]`，`intrinsic_visc` 位于 `[0.05, 4.50]`，压力字段为有限浮点数且不命中哨兵码集合。
 - `SpinRuleVersion`：所有比例、基线、学习率与裁剪阈值均以十进制字符串持久化于 SQLite，确保跨进程无精度损失恢复。
+
+## 4. 堵塞裁决参照契约
+
+- `PumpClogVerdict.reference_scope` 取值为 `same_beam_healthy_median`（同箱健康参照，默认）或 `global_healthy_mean`（同箱健康样本不足 3 时回退到全部健康通道的加权均值）。
+- `ManifoldDecision` 新增 `isolate_slots`（被排除出学习子集的泵位）与 `healthy_reference_digest`（健康参照通道集合的摘要）。同一批中健康泵位的裁决与参数，须与该批剔除堵塞泵位后重放的“健康泵专用批”逐字段一致。
+- 单泵有效读数少于 2 条时不得直接给出 `REPLACE_PACK`，除非堵塞分值达到 `replace_pack_dp_z × 1.25`；否则只能给出 `WARN_WATCH`。
